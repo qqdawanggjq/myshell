@@ -3,17 +3,96 @@
 #include<unistd.h>//fork()创建子进程,execvp()执行新程序，替换进程中的旧程序
 #include<sys/wait.h>//waitpid()可以指定等待哪一个子进程，wait只能等待任意一个子进程
 #include<stdlib.h>//getenv,setenv
+#include<fcntl.h>
 void my_cd(char * cmd[],int n)
 {
-    char old[4096];
-    char new[4096];
-    char * path;
-    if(n>2)
+    char old[4096];//保存旧路径
+    char new[4096];//保存新路径
+    char * path;//指向想要进入的目录
+    if(n>2)//cd最多俩个
     {
         fprintf(stderr,"cd:参数过多\n");
         return;
     }
-    
+    if(cmd[1]==NULL||strcmp("~",cmd[1])==0)//只有cd就是进入家目录
+    {
+        path=getenv("HOME");//getenv：获取环境变量
+    }
+    else if(strcmp("-",cmd[1])==0)
+    {
+        path=getenv("OLDPWD");
+    }
+    else
+    {
+        path=cmd[1];
+    }
+    if(path==NULL)
+    {
+        fprintf(stderr,"cd:目标目录未设置\n");//stderr:标准错误
+    }
+    if(getcwd(old,sizeof(old))==NULL)//保存切换之前的目录
+    {
+        perror("getcwd");
+        return;
+    }
+    if(chdir(path)==-1)//切换目录
+    {
+        perror("cd");
+        return;
+    }
+    if(getcwd(new,sizeof(new))==NULL)//保存切换之后的目录
+    {
+        perror("getcwd");
+        return;
+    }
+    if(setenv("OLDPWD",old,1)==-1)//设置切换之前的目录
+    {
+        perror("setenv");
+    }
+    if(setenv("PWD",new,1)==-1)//设置切换之后的目录
+    {
+        perror("setenv");
+    }
+    if(cmd[1]!=NULL&&strcmp("-",cmd[1])==0)//如果是cd -，需要打印切换后目录
+    {
+        printf("%s\n",new);
+    }
+}
+int is_redir(char * s)
+{
+    return strcmp(s,"<")==0||strcmp(s,">")==0||strcmp(s,">>")==0;
+}
+int my_redir(char * cmd[],int n)
+{
+    for(int i=0;i<n;i++)
+    {
+        if(is_redir(cmd[i]))
+        {
+            if(i==n-1||is_redir(cmd[i+1]))
+            {
+                fprintf(stderr,"重定向缺少文件名\n");
+                return -1;
+            }
+            i++;
+        }
+    }
+    int j=0;
+    for(int i=0;i<n;i++)
+    {
+        if(!is_redir(cmd[i]))
+        {
+            cmd[j]=cmd[i];
+            j++;
+            continue;
+        }
+        int fd,aim;
+        if(strcmp(cmd[i],"<")==0)
+        {
+            fd=open(cmd[i+1],O_RDONLY);
+            aim=0;
+        }
+        else if()
+    }
 }
 int main()
 {
