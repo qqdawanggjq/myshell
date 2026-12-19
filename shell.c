@@ -4,6 +4,8 @@
 #include<sys/wait.h>//waitpid()可以指定等待哪一个子进程，wait只能等待任意一个子进程
 #include<stdlib.h>//getenv,setenv
 #include<fcntl.h>//使用open和文件打开标志
+#include<signal.h>
+#include<errno.h>
 void my_cd(char * cmd[],int n)//实现cd内置命令
 {
     char old[4096];//保存旧路径
@@ -122,43 +124,177 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
     cmd[j]==NULL;
     return 0;
 }
-void my_pipe(char * cmd[],int n,int pos)
+// void my_pipe(char * cmd[],int n,int pos)//实现单管道
+// {
+//     if(pos==0||pos==n-1)//管道前后必须都有命令
+//     {
+//         fprintf(stderr,"管道缺少命令\n");
+//         return;
+//     }
+//     cmd[pos]==NULL;//分为管道左右俩个命令
+//     char ** right=&cmd[pos+1];//右命令
+//     int fd[2];//保存管道的俩个描述符
+//     if(pipe(fd)==-1)
+//     {
+//         perror("pipe");
+//         return;
+//     }
+//     pid_t pid1=fork();//左边的子进程
+//     if(pid1==-1)
+//     {
+//         //失败就关闭管道的读端和写端
+//         perror("fork");
+//         close(fd[0]);
+//         close(fd[1]);
+//         return;
+//     }
+//     if(pid1==0)
+//     {
+//         //将左进程的写端接入管道写端
+//         if(dup2(fd[1],1)==-1)
+//         {
+//             perror("dup2");
+//             _exit(1);
+//         }
+//         //终端写端已接入管道，子进程的管道端没用了，关闭
+//         close(fd[0]);
+//         close(fd[1]);
+//         execvp(cmd[0],cmd);//执行左命令
+//         perror("execvp");
+//         _exit(1);
+//     }
+//     pid_t pid2=fork();//右边的子进程
+//     if(pid2==-1)
+//     {
+//         perror("fork");
+//         close(fd[0]);
+//         close(fd[1]);
+//         //第二个子进程创建失败时还需要等待第一个子进程结束再退出
+//         waitpid(pid1,NULL,0);
+//         return;
+//     }
+//     if(pid2==0)
+//     {
+//         if(dup2(fd[0],0)==-1)
+//         {
+//             perror("dup2");
+//             _exit(1);
+//         }
+//         close(fd[0]);
+//         close(fd[1]);
+//         execvp(right[0],right);//执行右命令
+//         perror("execvp");
+//         _exit(1);
+//     }
+//     //关闭父进程的管道读端和写端，防止shell卡死
+//     close(fd[0]);
+//     close(fd[1]);
+//     //堵塞等待俩个子进程结束
+//     if(waitpid(pid1,NULL,0)==-1)
+//     {
+//         perror("waitpid");
+//     }
+//     if(waitpid(pid2,NULL,0)==-1)
+//     {
+//         perror("waitpid");
+//     }
+// }
+void my_pipe(char * cmd[],int n,int pos)//实现多管道
 {
-    if(pos==0||pos==n-1)
+    char ** command[100];//存放每个管道前后的命令起点
+    int num=1;//命令数目，一开始就有一个
+    command[0]=cmd;//第一个命令从头开始
+    for(int i=pos;i<n;i++)
     {
-        fprintf(stderr,"管道缺少命令\n");
-        return;
-    }
-    cmd[pos]==NULL;
-    char ** right=&cmd[pos+1];
-    int fd[2];
-    if(pipe(fd)==-1)
-    {
-        perror("pipe");
-        return;
-    }
-    pid_t pid1=fork();
-    if(pid1==-1)
-    {
-        perror("fork");
-        close(fd[0]);
-        close(fd[1]);
-        return;
-    }
-    if(pid1==0)
-    {
-        if(dup2(fd[1],1)==-1)
+        if(strcmp(cmd[i],"|")==0)
         {
-            perror("dup2");
+            if(i==0||i==n-1||cmd[i-1]==NULL)//最后一个指上一个命令也是管道
+            {
+                fprintf(stderr,"管道缺少命令\n");
+                return;
+            }
+            cmd[i]==NULL;
+            command[num]=&cmd[i+1];
+            num++;
+        }
+    }
+    int fd[100][2];//保存所有管道描述符
+    for(int i=0;i<num-1;i++)//管道数量比命令数量少一
+    {
+        if(pipe(fd[i])==-1)
+        {
+            perror("pipe");
+            for(int j=0;j<i;j++)//发生错误就关闭之前的所有管道描述符
+            {
+                close(fd[j][0]);
+                close(fd[j][1]);
+            }
+            return;
+        }
+    }
+    pid_t pid[100];//存放所有子进程pid
+    int i=0;//记录成功打开子进程的数目
+    for(i=0;i<num;i++)
+    {
+        pid[i]=fork();
+        if(pid[i]==-1)
+        {
+            perror("fork");
+            break;
+        }
+        if(pid[i]==0)
+        {
+            //除了第一个子进程外，所有进程的读端连接上一个管道的读端
+            if(i>0&&dup2(fd[i-1][0],0)==-1)
+            {
+                perror("dup2");
+                _exit(1);
+            }
+            //除了最后一个子进程外，所有进程的写端连接这个管道的写端
+            if(i<num-1&&dup2(fd[i][1],1)==-1)
+            {
+                perror("dup2");
+                _exit(1);
+            }
+            //关闭子进程所有管道描述符
+            for(int j=0;j<num-1;j++)
+            {
+                close(fd[j][0]);
+                close(fd[j][1]);
+            }
+            int m=0;//当前命令的字符串个数
+            while(command[i][m]!=NULL)
+            {
+                m++;
+            }
+            if(my_redir(command[i],m)==-1)//进行重定向并去掉重定向的命令
+            {
+                _exit(1);
+            }
+            if(command[i][0]==NULL)//除了重定向外没有其他外部命令
+            {
+                _exit(0);//正常结束
+            }
+            //执行当前命令
+            execvp(command[i][0],command[i]);
+            perror(execvp);
             _exit(1);
         }
-        close(fd[0]);
-        close(fd[1]);
-        execvp(cmd[0],cmd);
-        perror("execvp");
-        _exit(1);
     }
-    
+    //关闭父进程所有管道描述符
+    for(int j=0;j<num-1;j++)
+    {
+        close(fd[j][0]);
+        close(fd[j][1]);
+    }
+    //等待成功打开的所有子进程
+    for(int j=0;j<i;j++)
+    {
+        if(waitpid(pid[j],NULL,0)==-1)
+        {
+            perror("waitpid");
+        }
+    }
 }
 int main()
 {
@@ -188,6 +324,21 @@ int main()
         cmd[n]=NULL;//让execvp知道参数在哪里停止
         if(n==0)//命令为空
         {
+            continue;
+        }
+        int pos=-1;//记录管道位置
+        for(int i=0;i<n;i++)
+        {
+            if(strcmp(cmd[i],"|")==0)
+            {
+                pos=i;
+                break;
+            }
+        }
+        //管道执行在exit与cd之前，避免将管道中的cd和exit当成父进程中的普通内置命令执行
+        if(pos!=-1)
+        {
+            my_pipe(cmd,n,pos);
             continue;
         }
         //先判断n==0,如果cmd[0]=NULL,strcmp("exit",NULL)非法操作
