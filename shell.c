@@ -3,8 +3,8 @@
 #include<unistd.h>//fork()创建子进程,execvp()执行新程序，替换进程中的旧程序
 #include<sys/wait.h>//waitpid()可以指定等待哪一个子进程，wait只能等待任意一个子进程
 #include<stdlib.h>//getenv,setenv
-#include<fcntl.h>
-void my_cd(char * cmd[],int n)
+#include<fcntl.h>//使用open和文件打开标志
+void my_cd(char * cmd[],int n)//实现cd内置命令
 {
     char old[4096];//保存旧路径
     char new[4096];//保存新路径
@@ -58,25 +58,26 @@ void my_cd(char * cmd[],int n)
         printf("%s\n",new);
     }
 }
-int is_redir(char * s)
+int is_redir(char * s)//判断是不是重定向命令
 {
     return strcmp(s,"<")==0||strcmp(s,">")==0||strcmp(s,">>")==0;
 }
-int my_redir(char * cmd[],int n)
+int my_redir(char * cmd[],int n)//实现输入输出的重定向
 {
     for(int i=0;i<n;i++)
     {
         if(is_redir(cmd[i]))
         {
             if(i==n-1||is_redir(cmd[i+1]))
+            //如果是重定向命令，但下一个还是重定向命令或已经是最后一个
             {
                 fprintf(stderr,"重定向缺少文件名\n");
                 return -1;
             }
-            i++;
+            i++;//跳过文件名
         }
     }
-    int j=0;
+    int j=0;//保存除重定向命令之外的命令
     for(int i=0;i<n;i++)
     {
         if(!is_redir(cmd[i]))
@@ -84,15 +85,80 @@ int my_redir(char * cmd[],int n)
             cmd[j]=cmd[i];
             j++;
             continue;
-        }
+        }//如果不是重定向命令就保存且跳过
         int fd,aim;
         if(strcmp(cmd[i],"<")==0)
         {
             fd=open(cmd[i+1],O_RDONLY);
             aim=0;
         }
-        else if()
+        else if(strcmp(cmd[i],">")==0)
+        {
+            fd=open(cmd[i+1],O_WRONLY||O_CREAT||O_TRUNC,0666);
+            aim=1;//只写，没有就创建，覆盖输出
+        }
+        else if(strcmp(cmd[i],">>")==0)
+        {
+            fd=open(cmd[i+1],O_WRONLY||O_CREAT||O_TRUNC,0666);
+            aim=1;//只写，没有就创建，追加输出
+        }
+        if(fd==-1)
+        {
+            perror(cmd[i+1]);
+            return -1;
+        }
+        if(dup2(fd,aim)==-1)//重新指向输入或输出
+        {
+            perror("dup2");
+            close(fd);
+            return -1;
+        }
+        if(fd!=aim)
+        {
+            close(fd);//关闭重复的文件描述符
+        }
+        i++;//跳过文件
     }
+    cmd[j]==NULL;
+    return 0;
+}
+void my_pipe(char * cmd[],int n,int pos)
+{
+    if(pos==0||pos==n-1)
+    {
+        fprintf(stderr,"管道缺少命令\n");
+        return;
+    }
+    cmd[pos]==NULL;
+    char ** right=&cmd[pos+1];
+    int fd[2];
+    if(pipe(fd)==-1)
+    {
+        perror("pipe");
+        return;
+    }
+    pid_t pid1=fork();
+    if(pid1==-1)
+    {
+        perror("fork");
+        close(fd[0]);
+        close(fd[1]);
+        return;
+    }
+    if(pid1==0)
+    {
+        if(dup2(fd[1],1)==-1)
+        {
+            perror("dup2");
+            _exit(1);
+        }
+        close(fd[0]);
+        close(fd[1]);
+        execvp(cmd[0],cmd);
+        perror("execvp");
+        _exit(1);
+    }
+    
 }
 int main()
 {
@@ -142,6 +208,14 @@ int main()
         }
         else if(pid==0)//子进程
         {
+            if(my_redir(cmd,n)==-1)
+            {
+                _exit(1);
+            }
+            if(cmd[0]==NULL)//如果命令只有重定向命令
+            {
+                _exit(0);
+            }            
             execvp(cmd[0],cmd);//切换到cmd[0]里的程序，并把所有参数传入
             perror("execvp");
             _exit(1);//直接结束进程，不会输出缓存区里的输出
