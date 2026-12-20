@@ -4,8 +4,8 @@
 #include<sys/wait.h>//waitpid()可以指定等待哪一个子进程，wait只能等待任意一个子进程
 #include<stdlib.h>//getenv,setenv
 #include<fcntl.h>//使用open和文件打开标志
-#include<signal.h>
-#include<errno.h>
+#include<signal.h>//使用信号相关的函数，结构体和常量
+#include<errno.h>//使用errno,保存系统调用的错误信息
 void my_cd(char * cmd[],int n)//实现cd内置命令
 {
     char old[4096];//保存旧路径
@@ -126,38 +126,42 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
 }
 void my_sigchld(int sig)
 {
-    (void)sig;
-    int err=errno;
+    (void)sig;//无需使用信号，防止报错
+    int err=errno;//保存原来的错误信号，防止被waitpid修改
+    //不阻塞回收所有已经结束的子进程
     while(waitpid(-1,NULL,WNOHANG)>0){}
-    errno=err;
+    errno=err;//改回原来的错误信号
 }
-void my_child(int bg,const sigset_t * old)
-{
-    if(sigprocmask(SIG_SETMASK,old,NULL)==-1)
-    {
-        perror("sigprocmask");
-        _exit(1);
-    }
-    if(bg)
-    {
-        int fd=open("/dev/null",O_RDONLY);
-        if(fd==-1)
-        {
-            perror("/dev/null");
-            _exit(1);
-        }
-        if(dup2(fd,0)==-1)
-        {
-            perror("dup2");
-            close(fd);
-            _exit(1);
-        }
-        if(fd!=0)
-        {
-            close(fd);
-        }
-    }
-}
+// void my_child(int bg,const sigset_t * old)
+// {
+//     //子进程会继承父进程的对SIGCHLD的屏蔽，但子进程无需屏蔽，在这里恢复
+//     if(sigprocmask(SIG_SETMASK,old,NULL)==-1)
+//     {
+//         perror("sigprocmask");
+//         _exit(1);
+//     }
+//     if(bg)//如果是后台命令，则让进程读端指向/dev/null,这个文件永远为空，
+//           //读取时就遇到EOF,后台进程就不会和shell抢夺键盘输入
+//     {
+//         int fd=open("/dev/null",O_RDONLY);
+//         if(fd==-1)
+//         {
+//             perror("/dev/null");
+//             _exit(1);
+//         }
+//         if(dup2(fd,0)==-1)
+//         {
+//             perror("dup2");
+//             close(fd);
+//             _exit(1);
+//         }
+//         if(fd!=0)
+//         {
+//             close(fd);
+//         }
+//     }
+// }
+void my_child(int bg,int first,pid_t pgid,)
 // void my_pipe(char * cmd[],int n,int pos)//实现单管道
 // {
 //     if(pos==0||pos==n-1)//管道前后必须都有命令
@@ -278,6 +282,7 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
         }
         if(pid[i]==0)
         {
+            //只有第一个子进程且是后台命令才需要接入/dev/null,因为后面的进程读端都是接上一个进程的写端
             my_child(bg && i == 0,old);
             //除了第一个子进程外，所有进程的读端连接上一个管道的读端
             if(i>0&&dup2(fd[i-1][0],0)==-1)
@@ -324,11 +329,12 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
     }
     if(bg)
     {
-        if(i>0)
+        if(i>0)//如果是后台命令且至少打开了一个子进程
         {
+            //打印最后一个成功创建的子进程的pid
             printf("后台 PID: %ld\n",(long)pid[i-1]);
         }
-        return;
+        return;//直接退出，无需后面的阻塞等待
     }
     //等待成功打开的所有子进程
     for(int j=0;j<i;j++)
@@ -343,18 +349,21 @@ int main()
 {
     char str[1024];//存放一整行
     char * cmd[100];//存放命令
-    struct sigaction sa={0};
-    sa.sa_handler=my_sigchld;
-    sigemptyset(&sa.sa_mask);
+    struct sigaction sa={0};//信号处理配置表
+    sa.sa_handler=my_sigchld;//收到信号执行哪个函数
+    sigemptyset(&sa.sa_mask);//清空信号集合，无需屏蔽任何信号
+    //系统调用被信号打断后可以自动继续执行||子进程的暂停和恢复时不产生SIGCHLD通知
     sa.sa_flags=SA_RESETHAND||SA_NOCLDSTOP;
-    if(sigaction(SIGCHLD,&sa,NULL)==-1)
+    if(sigaction(SIGCHLD,&sa,NULL)==-1)//正式告诉操作系统如何处理SIGCHLD
     {
         perror("sigaction");
         return 1;
     }
+    //mask : 准备屏蔽哪些信号
+    //old ：保存之前的屏蔽设置
     sigset_t mask,old;
     sigemptyset(&mask);
-    sigaddset(&mask,SIGCHLD);
+    sigaddset(&mask,SIGCHLD);//加入要屏蔽的SIGCHLD,但是还没有正式生效
     while(1)//无限循环，让shell不断接受命令
     {
         printf("myshell$");
@@ -382,11 +391,11 @@ int main()
             continue;
         }
         int bg=0;
-        if(strcmp(cmd[n-1],"&")==0)
+        if(strcmp(cmd[n-1],"&")==0)//后台运行的标志，在命令的最后
         {
             bg=1;
             n--;
-            cmd[n]=NULL;
+            cmd[n]=NULL;//去掉后台命令
         }
         if(n==0)
         {
@@ -402,7 +411,8 @@ int main()
                 break;
             }
         }
-        if(pos==-1&&!bg)
+        if(pos==-1&&!bg)//只有没有管道并且是前台命令的时候，shell自己执行exit和cd
+        //不能让后台命令影响父进程
         {
             if(strcmp(cmd[0],"exit")==0)
             {
@@ -414,26 +424,28 @@ int main()
                 continue;
             }
         }
+        //正式屏蔽SIGCHLD信号，防止前台waitpid被信号处理函数提前回收
+        //SIG_BLOCK ： 在原来的屏蔽集合里添加信号
         if(sigprocmask(SIG_BLOCK,&mask,&old)==-1)
         {
             perror("sigprocmask");
             continue;
         }
-        if(pos!=-1)
+        if(pos!=-1)//如果有管道
         {
             my_pipe(cmd,n,pos,bg,&old);
         }
-        else
+        else//如果没管道
         {
             pid_t pid=fork();
             if(pid==-1)
             {
                 perror("fork");
             }
-            else if(pid==0)
+            else if(pid==0)//子进程
             {
-                my_child(bg,&old);
-                if(my_redir(cmd,n)==-1)
+                my_child(bg,&old);//恢复屏蔽，处理后台默认输入
+                if(my_redir(cmd,n)==-1)//处理重定向
                 {
                     _exit(1);
                 }
@@ -445,10 +457,24 @@ int main()
                 perror("execvp");
                 _exit(1);
             }
-            else if(bg)
+            else if(bg)//父进程且后台运行
             {
-                
+                //打印后台子进程pid,无需等待
+                printf("后台 PID: %ld\n",(long)pid);
             }
+            else//父进程且前台运行，要等待
+            {
+                if(waitpid(pid,NULL,0)==-1)
+                {
+                    perror("waitpid");
+                }
+            }
+        }
+        //无论刚才执行的是什么，最后都要恢复信号屏蔽设置，处理SIGCHLD, 回收结束子进程
+        if(sigprocmask(SIG_SETMASK,&old,NULL)==-1)
+        {
+            perror("sigprocmask");
+            return 1;
         }
         //管道执行在exit与cd之前，避免将管道中的cd和exit当成父进程中的普通内置命令执行
         // if(pos!=-1)
