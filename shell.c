@@ -124,6 +124,40 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
     cmd[j]==NULL;
     return 0;
 }
+void my_sigchld(int sig)
+{
+    (void)sig;
+    int err=errno;
+    while(waitpid(-1,NULL,WNOHANG)>0){}
+    errno=err;
+}
+void my_child(int bg,const sigset_t * old)
+{
+    if(sigprocmask(SIG_SETMASK,old,NULL)==-1)
+    {
+        perror("sigprocmask");
+        _exit(1);
+    }
+    if(bg)
+    {
+        int fd=open("/dev/null",O_RDONLY);
+        if(fd==-1)
+        {
+            perror("/dev/null");
+            _exit(1);
+        }
+        if(dup2(fd,0)==-1)
+        {
+            perror("dup2");
+            close(fd);
+            _exit(1);
+        }
+        if(fd!=0)
+        {
+            close(fd);
+        }
+    }
+}
 // void my_pipe(char * cmd[],int n,int pos)//实现单管道
 // {
 //     if(pos==0||pos==n-1)//管道前后必须都有命令
@@ -199,7 +233,7 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
 //         perror("waitpid");
 //     }
 // }
-void my_pipe(char * cmd[],int n,int pos)//实现多管道
+void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多管道
 {
     char ** command[100];//存放每个管道前后的命令起点
     int num=1;//命令数目，一开始就有一个
@@ -244,6 +278,7 @@ void my_pipe(char * cmd[],int n,int pos)//实现多管道
         }
         if(pid[i]==0)
         {
+            my_child(bg && i == 0,old);
             //除了第一个子进程外，所有进程的读端连接上一个管道的读端
             if(i>0&&dup2(fd[i-1][0],0)==-1)
             {
@@ -287,6 +322,14 @@ void my_pipe(char * cmd[],int n,int pos)//实现多管道
         close(fd[j][0]);
         close(fd[j][1]);
     }
+    if(bg)
+    {
+        if(i>0)
+        {
+            printf("后台 PID: %ld\n",(long)pid[i-1]);
+        }
+        return;
+    }
     //等待成功打开的所有子进程
     for(int j=0;j<i;j++)
     {
@@ -300,6 +343,18 @@ int main()
 {
     char str[1024];//存放一整行
     char * cmd[100];//存放命令
+    struct sigaction sa={0};
+    sa.sa_handler=my_sigchld;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags=SA_RESETHAND||SA_NOCLDSTOP;
+    if(sigaction(SIGCHLD,&sa,NULL)==-1)
+    {
+        perror("sigaction");
+        return 1;
+    }
+    sigset_t mask,old;
+    sigemptyset(&mask);
+    sigaddset(&mask,SIGCHLD);
     while(1)//无限循环，让shell不断接受命令
     {
         printf("myshell$");
@@ -326,6 +381,18 @@ int main()
         {
             continue;
         }
+        int bg=0;
+        if(strcmp(cmd[n-1],"&")==0)
+        {
+            bg=1;
+            n--;
+            cmd[n]=NULL;
+        }
+        if(n==0)
+        {
+            fprintf(stderr,"后台缺少命令\n");
+            continue;
+        }
         int pos=-1;//记录管道位置
         for(int i=0;i<n;i++)
         {
@@ -335,49 +402,97 @@ int main()
                 break;
             }
         }
-        //管道执行在exit与cd之前，避免将管道中的cd和exit当成父进程中的普通内置命令执行
+        if(pos==-1&&!bg)
+        {
+            if(strcmp(cmd[0],"exit")==0)
+            {
+                break;
+            }
+            if(strcmp(cmd[0],"cd")==0)
+            {
+                my_cd(cmd,n);
+                continue;
+            }
+        }
+        if(sigprocmask(SIG_BLOCK,&mask,&old)==-1)
+        {
+            perror("sigprocmask");
+            continue;
+        }
         if(pos!=-1)
         {
-            my_pipe(cmd,n,pos);
-            continue;
+            my_pipe(cmd,n,pos,bg,&old);
         }
-        //先判断n==0,如果cmd[0]=NULL,strcmp("exit",NULL)非法操作
-        if(strcmp("exit",cmd[0])==0)
+        else
         {
-            break;//退出shell
-        }
-        if(strcmp("cd",cmd[0])==0)//如果是cd,不能在子进程里进行
-        {
-            my_cd(cmd,n);
-            continue;//已执行，无需创建子进程
-        }
-        pid_t pid=fork();//创建子进程
-        if(pid==-1)
-        {
-            perror("fork");
-            continue;
-        }
-        else if(pid==0)//子进程
-        {
-            if(my_redir(cmd,n)==-1)
+            pid_t pid=fork();
+            if(pid==-1)
             {
+                perror("fork");
+            }
+            else if(pid==0)
+            {
+                my_child(bg,&old);
+                if(my_redir(cmd,n)==-1)
+                {
+                    _exit(1);
+                }
+                if(cmd[0]==NULL)
+                {
+                    _exit(0);
+                }
+                execvp(cmd[0],cmd);
+                perror("execvp");
                 _exit(1);
             }
-            if(cmd[0]==NULL)//如果命令只有重定向命令
+            else if(bg)
             {
-                _exit(0);
-            }            
-            execvp(cmd[0],cmd);//切换到cmd[0]里的程序，并把所有参数传入
-            perror("execvp");
-            _exit(1);//直接结束进程，不会输出缓存区里的输出
-        }
-        else//父进程
-        {
-            if(waitpid(pid,NULL,0)==-1)//阻塞等待子进程
-            {
-                perror("waitpid");
+                
             }
         }
+        //管道执行在exit与cd之前，避免将管道中的cd和exit当成父进程中的普通内置命令执行
+        // if(pos!=-1)
+        // {
+        //     my_pipe(cmd,n,pos);
+        //     continue;
+        // }
+        // //先判断n==0,如果cmd[0]=NULL,strcmp("exit",NULL)非法操作
+        // if(strcmp("exit",cmd[0])==0)
+        // {
+        //     break;//退出shell
+        // }
+        // if(strcmp("cd",cmd[0])==0)//如果是cd,不能在子进程里进行
+        // {
+        //     my_cd(cmd,n);
+        //     continue;//已执行，无需创建子进程
+        // }
+        // pid_t pid=fork();//创建子进程
+        // if(pid==-1)
+        // {
+        //     perror("fork");
+        //     continue;
+        // }
+        // else if(pid==0)//子进程
+        // {
+        //     if(my_redir(cmd,n)==-1)
+        //     {
+        //         _exit(1);
+        //     }
+        //     if(cmd[0]==NULL)//如果命令只有重定向命令
+        //     {
+        //         _exit(0);
+        //     }            
+        //     execvp(cmd[0],cmd);//切换到cmd[0]里的程序，并把所有参数传入
+        //     perror("execvp");
+        //     _exit(1);//直接结束进程，不会输出缓存区里的输出
+        // }
+        // else//父进程
+        // {
+        //     if(waitpid(pid,NULL,0)==-1)//阻塞等待子进程
+        //     {
+        //         perror("waitpid");
+        //     }
+        // }
     }
     return 0;
 }
