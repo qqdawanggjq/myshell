@@ -161,7 +161,52 @@ void my_sigchld(int sig)
 //         }
 //     }
 // }
-void my_child(int bg,int first,pid_t pgid,)
+void my_child(int bg,int first,pid_t pgid,const sigset_t * old)
+{
+    //如果是后台命令，就将它放进后台进程组
+    //如果pgid等于0,创建进程组，如果不为0,加入进程组
+    if(bg&&setpgid(0,pgid)==-1)
+    {
+        perror("setpgid");
+        _exit(1);
+    }
+    //恢复默认的信号处理方式
+    //SIG_DFL : 默认信号处理方式
+    //SIGINT : Ctrl+c, SIGQUIT : Ctrl+\
+
+    if(signal(SIGINT,SIG_DFL)==SIG_ERR||signal(SIGQUIT,SIG_DFL)==SIG_ERR)
+    {
+        perror("signal");
+        _exit(1);
+    }
+    //恢复父进程屏蔽的信号
+    if(sigprocmask(SIG_SETMASK,old,NULL)==-1)
+    {
+        perror("sigprocmask");
+        _exit(1);
+    }
+    //如果是后台命令且是第一个子进程，将标准输入连接/dev/null
+    if(bg&&first)
+    {
+        int fd=open("/dev/null",O_RDONLY);
+        if(fd==-1)
+        {
+            //当打开文件错误的时候，打印的是文件名
+            perror("/dev/null");
+            _exit(1);
+        }
+        if(dup2(fd,0)==-1)
+        {
+            perror("dup2");
+            close(fd);
+            _exit(1);
+        }
+        if(fd!=0)
+        {
+            close(fd);
+        }
+    }
+}
 // void my_pipe(char * cmd[],int n,int pos)//实现单管道
 // {
 //     if(pos==0||pos==n-1)//管道前后必须都有命令
@@ -283,7 +328,8 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
         if(pid[i]==0)
         {
             //只有第一个子进程且是后台命令才需要接入/dev/null,因为后面的进程读端都是接上一个进程的写端
-            my_child(bg && i == 0,old);
+            //pid[0] : 第一个子进程的pid
+            my_child(bg,i==0,pid[0],old);
             //除了第一个子进程外，所有进程的读端连接上一个管道的读端
             if(i>0&&dup2(fd[i-1][0],0)==-1)
             {
@@ -321,6 +367,13 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
             _exit(1);
         }
     }
+    //后台命令 -> 将当前子进程放进后台进程组失败 -> 错误不是子进程已执行execvp -> 
+    //错误不是子进程不存在 -> 打印错误
+    //因为子进程已经切换程序，所以这段代码由父进程执行
+    if(bg&&setpgid(pid[i],pid[0])==-1&&errno!=EACCES&&errno!=ESRCH)
+    {
+        perror("setpgid");
+    }
     //关闭父进程所有管道描述符
     for(int j=0;j<num-1;j++)
     {
@@ -345,10 +398,46 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
         }
     }
 }
+void my_prompt(void)
+{
+    const char * user=getenv("USER");//获取USER用户名环境变量
+    char host[256]={0};
+    char cwd[4096]={0};
+    //获取失败或用户名为空
+    if(user==NULL||user[0]=='\0')
+    {
+        user="user";
+    }
+    if(gethostname(host,sizeof(host))==-1)//获取电脑主机名
+    {
+        strcpy(host,"host");
+    }
+    //getcwd保证最后有\0, gethostname不保证最后有\0, 要手动添加
+    host[sizeof(host)-1]='\0';
+    if(getcwd(cwd,sizeof(cwd))==-1)//获取绝对路径
+    {
+        strcpy(cwd,"?");
+    }
+    if(isatty(STDOUT_FILENO))//判断是否是终端输出
+    {
+        printf("\033[1;32m%s@%s\033[0m:\033[1;34m%s\033[0m$",user,host,cwd);
+    }
+    else
+    {
+        printf("%s@%s:%s$",user,host,cwd);
+    }
+    fflush(stdout);//立即刷新缓冲区
+}
 int main()
 {
     char str[1024];//存放一整行
     char * cmd[100];//存放命令
+    //让shell忽略这俩个信号，只结束子进程，不会结束父进程
+    if(signal(SIGINT,SIG_IGN)==SIG_ERR||signal(SIGQUIT,SIG_IGN)==SIG_ERR)
+    {
+        perror("signal");
+        return 1;
+    }
     struct sigaction sa={0};//信号处理配置表
     sa.sa_handler=my_sigchld;//收到信号执行哪个函数
     sigemptyset(&sa.sa_mask);//清空信号集合，无需屏蔽任何信号
@@ -366,11 +455,21 @@ int main()
     sigaddset(&mask,SIGCHLD);//加入要屏蔽的SIGCHLD,但是还没有正式生效
     while(1)//无限循环，让shell不断接受命令
     {
-        printf("myshell$");
-        fflush(stdout);//一般缓冲区要满一行或换行符或程序结束才会输出，fflush让立即输出缓冲区内容，且不换行
+        //一般缓冲区要满一行或换行符或程序结束才会输出，fflush让立即输出缓冲区内容，且不换行
+        my_prompt(); 
         if(fgets(str,sizeof(str),stdin)==NULL)//输入一整行，包括换行符
         {
             break;
+        }
+        if(strchr(str,'\n')==NULL&&!feof(stdin))
+        {
+            int c=getchar();
+            if(c!='\n'&&c!=EOF)
+            {
+                while((c=getchar())!='\n'&&c!=EOF){}
+            }
+            fprintf(stderr,"命令过长\n");
+            continue;
         }
         char * p=strtok(str," \t\n");//第一次切割，第一部分保存在p里
         int n=0;//记录保存了多少个命令
@@ -444,7 +543,9 @@ int main()
             }
             else if(pid==0)//子进程
             {
-                my_child(bg,&old);//恢复屏蔽，处理后台默认输入
+                //恢复屏蔽，处理后台默认输入
+                //只有这一个子进程，所以它就是第一个，且进程组也就只有它
+                my_child(bg,1,0,&old);
                 if(my_redir(cmd,n)==-1)//处理重定向
                 {
                     _exit(1);
@@ -457,9 +558,19 @@ int main()
                 perror("execvp");
                 _exit(1);
             }
+            // else if(bg)//父进程且后台运行
+            // {
+            //     //打印后台子进程pid,无需等待
+            //     printf("后台 PID: %ld\n",(long)pid);
+            // }
             else if(bg)//父进程且后台运行
             {
-                //打印后台子进程pid,无需等待
+                //上一个是管道后台命令，这个是普通后台命令
+                if(setpgid(pid,pid)==-1&&errno!=EACCES&&errno!=ESRCH)
+                {
+                    perror("setpgid");
+                }
+                //打印后台进程pid, 无需阻塞等待
                 printf("后台 PID: %ld\n",(long)pid);
             }
             else//父进程且前台运行，要等待
