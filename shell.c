@@ -31,6 +31,7 @@ void my_cd(char * cmd[],int n)//实现cd内置命令
     if(path==NULL)
     {
         fprintf(stderr,"cd:目标目录未设置\n");//stderr:标准错误
+        return;
     }
     if(getcwd(old,sizeof(old))==NULL)//保存切换之前的目录
     {
@@ -96,12 +97,12 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
         }
         else if(strcmp(cmd[i],">")==0)
         {
-            fd=open(cmd[i+1],O_WRONLY||O_CREAT||O_TRUNC,0666);
+            fd=open(cmd[i+1],O_WRONLY|O_CREAT|O_TRUNC,0666);
             aim=1;//只写，没有就创建，覆盖输出
         }
         else if(strcmp(cmd[i],">>")==0)
         {
-            fd=open(cmd[i+1],O_WRONLY||O_CREAT||O_TRUNC,0666);
+            fd=open(cmd[i+1],O_WRONLY|O_CREAT|O_TRUNC,0666);
             aim=1;//只写，没有就创建，追加输出
         }
         if(fd==-1)
@@ -121,7 +122,7 @@ int my_redir(char * cmd[],int n)//实现输入输出的重定向
         }
         i++;//跳过文件
     }
-    cmd[j]==NULL;
+    cmd[j]=NULL;
     return 0;
 }
 void my_sigchld(int sig)
@@ -296,7 +297,7 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
                 fprintf(stderr,"管道缺少命令\n");
                 return;
             }
-            cmd[i]==NULL;
+            cmd[i]=NULL;
             command[num]=&cmd[i+1];
             num++;
         }
@@ -361,18 +362,18 @@ void my_pipe(char * cmd[],int n,int pos,int bg,const sigset_t * old)//实现多�
             {
                 _exit(0);//正常结束
             }
+            //后台命令 -> 将当前子进程放进后台进程组失败 -> 错误不是子进程已执行execvp -> 
+            //错误不是子进程不存在 -> 打印错误
+            //因为子进程已经切换程序，所以这段代码由父进程执行
+            if(bg&&setpgid(pid[i],pid[0])==-1&&errno!=EACCES&&errno!=ESRCH)
+            {
+                perror("setpgid");
+            }
             //执行当前命令
             execvp(command[i][0],command[i]);
-            perror(execvp);
+            perror(command[i][0]);
             _exit(1);
         }
-    }
-    //后台命令 -> 将当前子进程放进后台进程组失败 -> 错误不是子进程已执行execvp -> 
-    //错误不是子进程不存在 -> 打印错误
-    //因为子进程已经切换程序，所以这段代码由父进程执行
-    if(bg&&setpgid(pid[i],pid[0])==-1&&errno!=EACCES&&errno!=ESRCH)
-    {
-        perror("setpgid");
     }
     //关闭父进程所有管道描述符
     for(int j=0;j<num-1;j++)
@@ -414,7 +415,7 @@ void my_prompt(void)
     }
     //getcwd保证最后有\0, gethostname不保证最后有\0, 要手动添加
     host[sizeof(host)-1]='\0';
-    if(getcwd(cwd,sizeof(cwd))==-1)//获取绝对路径
+    if(getcwd(cwd,sizeof(cwd))==NULL)//获取绝对路径
     {
         strcpy(cwd,"?");
     }
@@ -442,7 +443,7 @@ int main()
     sa.sa_handler=my_sigchld;//收到信号执行哪个函数
     sigemptyset(&sa.sa_mask);//清空信号集合，无需屏蔽任何信号
     //系统调用被信号打断后可以自动继续执行||子进程的暂停和恢复时不产生SIGCHLD通知
-    sa.sa_flags=SA_RESETHAND||SA_NOCLDSTOP;
+    sa.sa_flags=SA_RESETHAND|SA_NOCLDSTOP;
     if(sigaction(SIGCHLD,&sa,NULL)==-1)//正式告诉操作系统如何处理SIGCHLD
     {
         perror("sigaction");
