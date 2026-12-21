@@ -461,12 +461,15 @@ int main()
         {
             break;
         }
-        if(strchr(str,'\n')==NULL&&!feof(stdin))
+        //防止命令过长
+        //feof : 判断指定输入流的文件结束标志是否已经设置
+        if(strchr(str,'\n')==NULL&&!feof(stdin))//判断命令最后有没有\n,以及是否读到命令结尾
         {
+            //再输入一个字符，判断还有没有输入内容
             int c=getchar();
-            if(c!='\n'&&c!=EOF)
+            if(c!='\n'&&c!=EOF)//如果不是\n或EOF,说明命令太长了
             {
-                while((c=getchar())!='\n'&&c!=EOF){}
+                while((c=getchar())!='\n'&&c!=EOF){}//不断读取剩下的字符，直到命令结束，防止下一条命令出错
             }
             fprintf(stderr,"命令过长\n");
             continue;
